@@ -13,6 +13,12 @@ server/
 RealtimeSTT.code-workspace
 check_versions.py
 
+# Local model cache
+models/
+
+# Temporary/saved audio files
+/tmp/whisper_audio_*.wav
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
