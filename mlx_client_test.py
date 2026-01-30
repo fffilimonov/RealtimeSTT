@@ -10,7 +10,7 @@ import numpy as np
 import time
 import sys
 
-async def test_mlx_server(audio_file, control_port=8765, data_port=8766):
+async def test_mlx_server(audio_file, control_port=8765, data_port=8766, language='en'):
     """Test the MLX STT server"""
     
     # Load audio
@@ -30,6 +30,9 @@ async def test_mlx_server(audio_file, control_port=8765, data_port=8766):
     
     # Connect to control socket
     async with websockets.connect(control_url) as control_ws:
+        # Send language preference
+        await control_ws.send(json.dumps({'language': language}))
+        
         # Receive session ID
         init_msg = await control_ws.recv()
         init_data = json.loads(init_msg)
@@ -146,9 +149,10 @@ if __name__ == "__main__":
     audio_file = sys.argv[1] if len(sys.argv) > 1 else "test_audio/five_sentences.wav"
     control_port = int(sys.argv[2]) if len(sys.argv) > 2 else 8765
     data_port = int(sys.argv[3]) if len(sys.argv) > 3 else 8766
+    language = sys.argv[4] if len(sys.argv) > 4 else 'en'
     
     try:
-        result = asyncio.run(test_mlx_server(audio_file, control_port, data_port))
+        result = asyncio.run(test_mlx_server(audio_file, control_port, data_port, language))
         print(f"\n✅ Test complete!")
     except Exception as e:
         print(f"\n❌ Test failed: {e}")

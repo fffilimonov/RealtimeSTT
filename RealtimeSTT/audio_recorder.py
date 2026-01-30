@@ -113,7 +113,8 @@ if platform.system() != 'Darwin':
 class TranscriptionWorker:
     def __init__(self, conn, stdout_pipe, model_path, download_root, compute_type, gpu_device_index, device,
                  ready_event, shutdown_event, interrupt_stop_event, beam_size, initial_prompt, suppress_tokens,
-                 batch_size, faster_whisper_vad_filter, normalize_audio, backend="faster-whisper"):
+                 batch_size, faster_whisper_vad_filter, normalize_audio, backend="faster-whisper", 
+                 whisper_pool_queues=None):
         self.conn = conn
         self.stdout_pipe = stdout_pipe
         self.model_path = model_path
@@ -131,6 +132,7 @@ class TranscriptionWorker:
         self.faster_whisper_vad_filter = faster_whisper_vad_filter
         self.normalize_audio = normalize_audio
         self.backend = backend  # Store backend choice
+        self.whisper_pool_queues = whisper_pool_queues  # (request_queue, response_queue)
         self.queue = queue.Queue()
 
     def custom_print(self, *args, **kwargs):
@@ -159,8 +161,19 @@ class TranscriptionWorker:
              system_signal.signal(system_signal.SIGINT, system_signal.SIG_IGN)
              __builtins__['print'] = self.custom_print
 
+        # Debug: Check parameter
+        print(f"DEBUG: whisper_pool_queues = {self.whisper_pool_queues}")
+        
+        # Check if using external worker pool
+        if self.whisper_pool_queues is not None:
+            print("✅ Using external Whisper worker pool - skipping model loading")
+            logging.info("Using external Whisper worker pool - skipping model loading")
+            model = None
+            self.request_queue, self.results_dict = self.whisper_pool_queues
+            self.ready_event.set()
+            logging.debug("TranscriptionWorker ready with external pool")
         # Initialize model based on backend
-        if self.backend == "mlx-whisper":
+        elif self.backend == "mlx-whisper":
             if not MLX_AVAILABLE:
                 raise ImportError("MLX-Whisper is not installed. Install it with: pip install mlx-whisper")
             
@@ -258,7 +271,39 @@ class TranscriptionWorker:
                         if use_prompt:
                             prompt = self.initial_prompt if self.initial_prompt else None
 
-                        if self.backend == "mlx-whisper":
+                        if self.whisper_pool_queues is not None:
+                            # Use external worker pool
+                            import uuid
+                            import os
+                            # Create unique request ID using PID + UUID
+                            request_id = f"{os.getpid()}_{str(uuid.uuid4())}"
+                            
+                            # Submit to pool via queue
+                            self.request_queue.put({
+                                'request_id': request_id,
+                                'audio': audio,
+                                'language': language if language else ''
+                            })
+                            
+                            # Poll results dict for our response
+                            timeout_start = time.time()
+                            result = None
+                            while time.time() - timeout_start < 30:  # 30s timeout
+                                if request_id in self.results_dict:
+                                    result = dict(self.results_dict[request_id])
+                                    del self.results_dict[request_id]  # Clean up
+                                    break
+                                time.sleep(0.01)
+                            
+                            if result:
+                                text = result.get('text', '')
+                                # Create compatible objects
+                                segments = [MLXTranscriptionSegment(text)]
+                                info = MLXTranscriptionInfo(language or "unknown", 1.0)
+                            else:
+                                raise Exception("Transcription timeout or failed")
+                        
+                        elif self.backend == "mlx-whisper":
                             # MLX-Whisper transcription
                             kwargs = {
                                 "path_or_hf_repo": self.mlx_model_path,
@@ -419,6 +464,7 @@ class AudioToTextRecorder:
                  faster_whisper_vad_filter: bool = True,
                  normalize_audio: bool = False,
                  start_callback_in_new_thread: bool = False,
+                 whisper_pool_queues=None,  # (request_queue, response_queue) for external pool
                  ):
         """
         Initializes an audio recorder and  transcription
@@ -772,6 +818,7 @@ class AudioToTextRecorder:
         self.normalize_audio = normalize_audio
         self.awaiting_speech_end = False
         self.start_callback_in_new_thread = start_callback_in_new_thread
+        self.whisper_pool_queues = whisper_pool_queues  # (request_queue, response_queue)
 
         # ----------------------------------------------------------------------------
         # Named logger configuration
@@ -844,6 +891,7 @@ class AudioToTextRecorder:
                 self.faster_whisper_vad_filter,
                 self.normalize_audio,
                 self.backend,  # Pass backend parameter
+                self.whisper_pool_queues,  # Pass external worker pool queues
             )
         )
 
@@ -1011,6 +1059,17 @@ class AudioToTextRecorder:
                 verbose=False,
                 onnx=silero_use_onnx
             )
+            
+            # Use Apple Silicon GPU (MPS) if available
+            if torch.backends.mps.is_available() and not silero_use_onnx:
+                self.silero_vad_device = torch.device("mps")
+                self.silero_vad_model = self.silero_vad_model.to(self.silero_vad_device)
+                print(f"✅ Silero VAD using Apple Silicon GPU (MPS)")
+                logger.info("Silero VAD using Apple Silicon GPU (MPS)")
+            else:
+                self.silero_vad_device = torch.device("cpu")
+                print(f"⚠️  Silero VAD using CPU")
+                logger.info("Silero VAD using CPU")
 
         except Exception as e:
             logger.exception(f"Error initializing Silero VAD "
@@ -2603,9 +2662,20 @@ class AudioToTextRecorder:
         self.silero_working = True
         audio_chunk = np.frombuffer(chunk, dtype=np.int16)
         audio_chunk = audio_chunk.astype(np.float32) / INT16_MAX_ABS_VALUE
-        vad_prob = self.silero_vad_model(
-            torch.from_numpy(audio_chunk),
-            SAMPLE_RATE).item()
+        
+        # Move audio to the same device as VAD model (MPS or CPU)
+        audio_tensor = torch.from_numpy(audio_chunk).to(self.silero_vad_device)
+        
+        # Debug: Log device on first run
+        if not hasattr(self, '_silero_device_logged'):
+            import sys
+            sys.stdout.flush()
+            sys.stderr.write(f"🔍 Silero VAD inference running on: {audio_tensor.device}\n")
+            sys.stderr.flush()
+            logger.info(f"Silero VAD inference running on: {audio_tensor.device}")
+            self._silero_device_logged = True
+        
+        vad_prob = self.silero_vad_model(audio_tensor, SAMPLE_RATE).item()
         is_silero_speech_active = vad_prob > (1 - self.silero_sensitivity)
         if is_silero_speech_active:
             if not self.is_silero_speech_active and self.use_extended_logging:
