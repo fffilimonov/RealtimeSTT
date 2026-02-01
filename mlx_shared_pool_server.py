@@ -32,8 +32,8 @@ class SessionRecorder:
     
     def start(self, whisper_pool):
         """Initialize and start recorder with shared pool"""
-        # Pass worker pool queue and results dict to AudioToTextRecorder
-        pool_queues = (whisper_pool.request_queue, whisper_pool.results)
+        # Pass worker pool queue, results dict, and completion queue to AudioToTextRecorder
+        pool_queues = (whisper_pool.request_queue, whisper_pool.results, whisper_pool.completion_queue)
         
         self.recorder = AudioToTextRecorder(
             use_microphone=False,
@@ -42,6 +42,7 @@ class SessionRecorder:
             backend='mlx-whisper',
             language=self.language,
             # Optimized settings: reduce boundary losses with acceptable latency
+            silero_use_onnx=True,             # Use CPU-based ONNX (more efficient than MPS for VAD)
             silero_sensitivity=0.15,          # Less aggressive than 0.05, more than default 0.4
             post_speech_silence_duration=0.7, # Wait longer to finalize (reduce boundary loss)
             min_length_of_recording=0.5,      # Longer minimum to avoid tiny fragments
@@ -115,6 +116,16 @@ class SharedPoolServer:
             self.whisper_pool.start()
         
         await self.loop.run_in_executor(None, init_pool)
+    
+    async def monitor_stats(self):
+        """Periodically log pool statistics"""
+        while True:
+            await asyncio.sleep(5)
+            if self.whisper_pool:
+                stats = self.whisper_pool.stats()
+                print(f"[STATS] Active sessions: {len(self.sessions)} | "
+                      f"Queue size: {stats['queue_size']} | "
+                      f"Workers: {stats['alive_workers']}/{stats['total_workers']}")
     
     async def control_handler(self, websocket):
         """Handle control connections"""
@@ -258,6 +269,9 @@ class SharedPoolServer:
         print(f"✅ Data server: ws://0.0.0.0:{self.data_port}")
         print(f"✅ Server ready\n")
         
+        # Start stats monitoring
+        stats_task = asyncio.create_task(self.monitor_stats())
+        
         try:
             await asyncio.gather(
                 control_server.wait_closed(),
@@ -265,6 +279,7 @@ class SharedPoolServer:
             )
         except KeyboardInterrupt:
             print("\nShutting down...")
+            stats_task.cancel()
             if self.whisper_pool:
                 await self.loop.run_in_executor(None, self.whisper_pool.shutdown)
 

@@ -169,7 +169,13 @@ class TranscriptionWorker:
             print("✅ Using external Whisper worker pool - skipping model loading")
             logging.info("Using external Whisper worker pool - skipping model loading")
             model = None
-            self.request_queue, self.results_dict = self.whisper_pool_queues
+            # Expecting (request_queue, results_dict, completion_queue)
+            if len(self.whisper_pool_queues) == 3:
+                self.request_queue, self.results_dict, self.completion_queue = self.whisper_pool_queues
+            else:
+                # Fallback for old format (2 items)
+                self.request_queue, self.results_dict = self.whisper_pool_queues
+                self.completion_queue = None
             self.ready_event.set()
             logging.debug("TranscriptionWorker ready with external pool")
         # Initialize model based on backend
@@ -275,25 +281,67 @@ class TranscriptionWorker:
                             # Use external worker pool
                             import uuid
                             import os
+                            
                             # Create unique request ID using PID + UUID
                             request_id = f"{os.getpid()}_{str(uuid.uuid4())}"
                             
                             # Submit to pool via queue
+                            submit_time = time.time()
+                            
                             self.request_queue.put({
                                 'request_id': request_id,
                                 'audio': audio,
-                                'language': language if language else ''
+                                'language': language if language else '',
+                                'submit_time': submit_time
                             })
                             
-                            # Poll results dict for our response
-                            timeout_start = time.time()
+                            # Wait for result using completion queue or fallback to polling
                             result = None
-                            while time.time() - timeout_start < 30:  # 30s timeout
-                                if request_id in self.results_dict:
-                                    result = dict(self.results_dict[request_id])
-                                    del self.results_dict[request_id]  # Clean up
-                                    break
-                                time.sleep(0.01)
+                            if self.completion_queue is not None:
+                                # Wait for completion notification (efficient)
+                                timeout_start = time.time()
+                                while time.time() - timeout_start < 30:
+                                    try:
+                                        completed_id = self.completion_queue.get(timeout=0.5)
+                                        if completed_id == request_id:
+                                            # Our request is done
+                                            if request_id in self.results_dict:
+                                                result = dict(self.results_dict[request_id])
+                                                del self.results_dict[request_id]
+                                                wait_time = time.time() - submit_time
+                                                queue_wait = result.get('queue_wait', 0)
+                                                transcribe_time = result.get('transcribe_time', 0)
+                                                print(f"[Client-{os.getpid()}] ✓ Got result | Wait: {wait_time:.3f}s (queue: {queue_wait:.3f}s, transcribe: {transcribe_time:.3f}s) [QUEUE-BASED]")
+                                            break
+                                        else:
+                                            # Put it back for another waiter
+                                            self.completion_queue.put(completed_id)
+                                            time.sleep(0.01)
+                                    except:
+                                        # Check if result appeared anyway
+                                        if request_id in self.results_dict:
+                                            result = dict(self.results_dict[request_id])
+                                            del self.results_dict[request_id]
+                                            wait_time = time.time() - submit_time
+                                            queue_wait = result.get('queue_wait', 0)
+                                            transcribe_time = result.get('transcribe_time', 0)
+                                            print(f"[Client-{os.getpid()}] ✓ Got result | Wait: {wait_time:.3f}s (queue: {queue_wait:.3f}s, transcribe: {transcribe_time:.3f}s) [FALLBACK]")
+                                            break
+                            else:
+                                # Fallback: Poll results dict with reduced frequency
+                                timeout_start = time.time()
+                                poll_count = 0
+                                while time.time() - timeout_start < 30:
+                                    if request_id in self.results_dict:
+                                        result = dict(self.results_dict[request_id])
+                                        del self.results_dict[request_id]
+                                        wait_time = time.time() - submit_time
+                                        queue_wait = result.get('queue_wait', 0)
+                                        transcribe_time = result.get('transcribe_time', 0)
+                                        print(f"[Client-{os.getpid()}] ✓ Got result | Wait: {wait_time:.3f}s (queue: {queue_wait:.3f}s, transcribe: {transcribe_time:.3f}s, polls: {poll_count}) [POLLING]")
+                                        break
+                                    poll_count += 1
+                                    time.sleep(0.1)  # Reduced from 0.01s to 0.1s for 10x less CPU
                             
                             if result:
                                 text = result.get('text', '')
@@ -818,7 +866,7 @@ class AudioToTextRecorder:
         self.normalize_audio = normalize_audio
         self.awaiting_speech_end = False
         self.start_callback_in_new_thread = start_callback_in_new_thread
-        self.whisper_pool_queues = whisper_pool_queues  # (request_queue, response_queue)
+        self.whisper_pool_queues = whisper_pool_queues  # (request_queue, results_dict, completion_queue)
 
         # ----------------------------------------------------------------------------
         # Named logger configuration
@@ -2653,6 +2701,8 @@ class AudioToTextRecorder:
             data (bytes): raw bytes of audio data (1024 raw bytes with
             16000 sample rate and 16 bits per sample)
         """
+        vad_start = time.time()
+        
         if self.sample_rate != 16000:
             pcm_data = np.frombuffer(chunk, dtype=np.int16)
             data_16000 = signal.resample_poly(
@@ -2674,8 +2724,21 @@ class AudioToTextRecorder:
             sys.stderr.flush()
             logger.info(f"Silero VAD inference running on: {audio_tensor.device}")
             self._silero_device_logged = True
+            self._silero_call_count = 0
+            self._silero_total_time = 0
         
         vad_prob = self.silero_vad_model(audio_tensor, SAMPLE_RATE).item()
+        vad_time = time.time() - vad_start
+        
+        # Track VAD timing stats
+        self._silero_call_count += 1
+        self._silero_total_time += vad_time
+        if self._silero_call_count % 100 == 0:
+            avg_time = self._silero_total_time / self._silero_call_count
+            import sys
+            sys.stderr.write(f"[VAD-PID{os.getpid()}] 100 calls | Avg: {avg_time*1000:.2f}ms | Last: {vad_time*1000:.2f}ms\n")
+            sys.stderr.flush()
+        
         is_silero_speech_active = vad_prob > (1 - self.silero_sensitivity)
         if is_silero_speech_active:
             if not self.is_silero_speech_active and self.use_extended_logging:

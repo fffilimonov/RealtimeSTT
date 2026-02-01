@@ -14,11 +14,12 @@ sys.path.insert(0, '/Users/vf/asr/RealtimeSTT')
 class WhisperWorker:
     """Worker that only runs Whisper model transcriptions"""
     
-    def __init__(self, worker_id, request_queue, results_dict, ready_event,
+    def __init__(self, worker_id, request_queue, results_dict, completion_queue, ready_event,
                  model='medium', backend='mlx-whisper', model_path=None, save_audio=False):
         self.worker_id = worker_id
         self.request_queue = request_queue
         self.results_dict = results_dict
+        self.completion_queue = completion_queue
         self.ready_event = ready_event
         self.model = model
         self.backend = backend
@@ -87,7 +88,10 @@ class WhisperWorker:
         # Process transcription requests
         while True:
             try:
+                # Track queue wait time
+                queue_get_start = time.time()
                 request = self.request_queue.get(timeout=1)
+                queue_wait_time = time.time() - queue_get_start
                 
                 if request is None:  # Shutdown signal
                     print(f"[Whisper Worker {self.worker_id}] Shutting down")
@@ -96,6 +100,11 @@ class WhisperWorker:
                 request_id = request['request_id']
                 audio_data = request['audio']
                 language = request.get('language', '')
+                submit_time = request.get('submit_time', time.time())
+                
+                # Calculate time request was in queue
+                queue_wait_total = time.time() - submit_time
+                print(f"[W{self.worker_id}] Processing {request_id[:12]}... | Queue wait: {queue_wait_total:.3f}s")
                 
                 # Save audio for debugging if enabled
                 if self.save_audio:
@@ -126,7 +135,8 @@ class WhisperWorker:
                         print(f"[Whisper Worker {self.worker_id}] Failed to save audio: {e}")
                 
                 try:
-                    # Transcribe
+                    # Transcribe with timing
+                    transcribe_start = time.time()
                     if self.backend == 'mlx-whisper':
                         import mlx_whisper
                         result = mlx_whisper.transcribe(
@@ -142,12 +152,22 @@ class WhisperWorker:
                         )
                         text = ' '.join([seg.text for seg in segments])
                     
+                    transcribe_time = time.time() - transcribe_start
+                    
                     # Store result in shared dict
                     self.results_dict[request_id] = {
                         'text': text.strip(),
                         'worker_id': self.worker_id,
-                        'timestamp': time.time()
+                        'timestamp': time.time(),
+                        'queue_wait': queue_wait_total,
+                        'transcribe_time': transcribe_time
                     }
+                    
+                    # Signal completion via queue
+                    self.completion_queue.put(request_id)
+                    
+                    total_time = time.time() - submit_time
+                    print(f"[W{self.worker_id}] ✓ {request_id[:12]}... | Transcribe: {transcribe_time:.3f}s | Total: {total_time:.3f}s")
                     
                 except Exception as e:
                     print(f"[Whisper Worker {self.worker_id}] Transcription error: {e}")
@@ -157,6 +177,9 @@ class WhisperWorker:
                         'worker_id': self.worker_id,
                         'timestamp': time.time()
                     }
+                    
+                    # Signal completion via queue even on error
+                    self.completion_queue.put(request_id)
             
             except queue.Empty:
                 continue
@@ -178,9 +201,10 @@ class WhisperWorkerPool:
         self.save_audio = save_audio
         
         self.request_queue = mp.Queue()
-        # Use Manager.dict() for results instead of queue
+        # Use Manager.dict() for results and completion queue for notifications
         self.manager = mp.Manager()
         self.results = self.manager.dict()
+        self.completion_queue = mp.Queue()  # Workers notify completion here
         
         self.workers = []
         self.worker_processes = []
@@ -205,6 +229,7 @@ class WhisperWorkerPool:
                 worker_id=i,
                 request_queue=self.request_queue,
                 results_dict=self.results,
+                completion_queue=self.completion_queue,
                 ready_event=ready_event,
                 model=self.model,
                 backend=self.backend,
@@ -231,18 +256,35 @@ class WhisperWorkerPool:
         self.request_queue.put({
             'request_id': request_id,
             'audio': audio_data,
-            'language': language
+            'language': language,
+            'submit_time': time.time()
         })
     
     def get_result(self, request_id, timeout=30):
-        """Get transcription result by request_id"""
+        """Get transcription result by request_id waiting for completion notification"""
         start_time = time.time()
+        
+        # Wait for completion notification
         while time.time() - start_time < timeout:
-            if request_id in self.results:
-                result = dict(self.results[request_id])
-                del self.results[request_id]  # Clean up
-                return result
-            time.sleep(0.01)
+            try:
+                completed_id = self.completion_queue.get(timeout=0.5)
+                if completed_id == request_id:
+                    # Our request is done
+                    if request_id in self.results:
+                        result = dict(self.results[request_id])
+                        del self.results[request_id]  # Clean up
+                        return result
+                else:
+                    # Put it back for another waiter
+                    self.completion_queue.put(completed_id)
+                    time.sleep(0.01)
+            except queue.Empty:
+                # Check if result appeared anyway
+                if request_id in self.results:
+                    result = dict(self.results[request_id])
+                    del self.results[request_id]
+                    return result
+        
         return None
     
     def shutdown(self):
@@ -263,10 +305,15 @@ class WhisperWorkerPool:
     def stats(self):
         """Get pool statistics"""
         alive = sum(1 for p in self.worker_processes if p.is_alive())
+        qsize = 0
+        try:
+            qsize = self.request_queue.qsize()
+        except:
+            pass
         return {
             'total_workers': self.num_workers,
             'alive_workers': alive,
-            'queue_size': self.request_queue.qsize()
+            'queue_size': qsize
         }
 
 
